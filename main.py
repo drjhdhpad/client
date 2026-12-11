@@ -1,8 +1,8 @@
-"""ChatHub — клиент v2.1 (три панели: чаты | переписка | участники)
+"""ChatHub — клиент v2.2 (три панели, ЛС, истории)
 Запуск:      python main.py
 Зависимости: pip install pillow   (без неё картинки придут как файлы)
 
-Полностью совместим с сервером и протоколом v1.
+Истории работают с новым server.py (со старым сервером всё остальное работает как раньше).
 """
 import io
 import json
@@ -32,7 +32,7 @@ except Exception:
     ImageGrab = None
 
 APP = "ChatHub"
-DEFAULT_HOST = '192.168.84.62'
+DEFAULT_HOST = "127.0.0.1"
 PORT = 5000
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 RECEIVED_DIR = os.path.join(BASE_DIR, "received")
@@ -42,6 +42,13 @@ MAX_MEDIA_MB = 50
 MAX_PACKET = 64 * 1024 * 1024        # защита от битого заголовка
 GROUP_WINDOW = 120                   # сек: подряд идущие сообщения склеиваются
 MAX_MSG_LEN = 4000
+PAYLOAD_TYPES = ("media", "story", "story_post")   # пакеты с бинарным хвостом
+STORY_TTL = 24 * 3600
+STORY_MAX_MB = 10
+# Ctrl+C/V/X/A/Z на русской раскладке: Tk не узнаёт эти клавиши, ловим по коду клавиши
+CTRL_KEYCODES = ({86: "<<Paste>>", 67: "<<Copy>>", 88: "<<Cut>>", 65: "<<SelectAll>>", 90: "<<Undo>>"}
+                 if sys.platform.startswith("win") else
+                 {55: "<<Paste>>", 54: "<<Copy>>", 53: "<<Cut>>", 38: "<<SelectAll>>", 52: "<<Undo>>"})
 URL_RE = re.compile(r"https?://[^\s<>\"']+")
 
 C = {
@@ -85,7 +92,7 @@ def read_packet(s):
     if raw is None:
         return None
     ev = json.loads(raw.decode("utf-8"))
-    if ev.get("type") == "media":
+    if ev.get("type") in PAYLOAD_TYPES:
         n = int(ev.get("size", 0))
         if n < 0 or n > MAX_PACKET:
             raise ValueError("неверный размер вложения")
@@ -209,6 +216,18 @@ def fmt_ts(v=None):
     return datetime.now().strftime("%H:%M")
 
 
+def time_ago(t):
+    try:
+        d = max(0, time.time() - float(t))
+    except (TypeError, ValueError):
+        return ""
+    if d < 60:
+        return "только что"
+    if d < 3600:
+        return f"{int(d // 60)} мин назад"
+    return f"{int(d // 3600)} ч назад"
+
+
 def parse_host(raw):
     if raw.count(":") == 1:
         h, p = raw.rsplit(":", 1)
@@ -302,7 +321,23 @@ class MessageInput(tk.Frame):
         self.t.bind("<KeyRelease>", lambda e: self._resize())
         self.t.bind("<FocusIn>", self._ph_off)
         self.t.bind("<FocusOut>", self._ph_on)
+        self.t.bind("<Button-3>", self._ctx)
+        if sys.platform == "darwin":
+            self.t.bind("<Button-2>", self._ctx)
         self._ph_on()
+
+    def _ctx(self, e):
+        self.t.focus_set()
+        self._ph_off()
+        m = tk.Menu(self, tearoff=0, bg=C["card"], fg=C["fg"],
+                    activebackground=C["accent"], activeforeground=C["bg"], bd=0)
+        for label, ev in (("Вырезать", "<<Cut>>"), ("Копировать", "<<Copy>>"),
+                          ("Вставить", "<<Paste>>")):
+            m.add_command(label=label, command=lambda v=ev: (self.t.event_generate(v),
+                                                               self.after(10, self._resize)))
+        m.add_separator()
+        m.add_command(label="Выделить всё", command=lambda: self.t.tag_add("sel", "1.0", "end-1c"))
+        m.tk_popup(e.x_root, e.y_root)
 
     def _ph_on(self, _=None):
         if not self.t.get("1.0", "end-1c"):
@@ -485,6 +520,344 @@ class ChatLog(tk.Frame):
         m.tk_popup(e.x_root, e.y_root)
 
 
+class StoryViewer:
+    """Просмотр историй как в Telegram: полоски прогресса, тап слева/справа,
+    удержание — пауза, ←/→, пробел, Esc."""
+    W, H, DUR, TICK = 420, 740, 5000, 40
+
+    def __init__(self, app, groups, gi):
+        self.app, self.groups, self.gi = app, groups, gi
+        self.si = self._first_unseen(gi)
+        self.elapsed, self.hold, self.user_pause, self.loading = 0, False, False, False
+        self.photos, self.bar, self._press = {}, None, 0
+        w = self.win = tk.Toplevel(app.root)
+        w.title("Истории")
+        w.configure(bg="#000")
+        w.resizable(False, False)
+        w.geometry(f"{self.W}x{self.H}")
+        self.cv = tk.Canvas(w, width=self.W, height=self.H, bg="#000", highlightthickness=0)
+        self.cv.pack()
+        self.cv.bind("<ButtonPress-1>", self._down)
+        self.cv.bind("<ButtonRelease-1>", self._up)
+        w.bind("<Escape>", lambda e: self.close())
+        w.bind("<Left>", lambda e: self.prev())
+        w.bind("<Right>", lambda e: self.next())
+        w.bind("<space>", lambda e: self._toggle_pause())
+        w.protocol("WM_DELETE_WINDOW", self.close)
+        w.focus_force()
+        self.show()
+        w.after(self.TICK, self._tick)
+
+    def _first_unseen(self, gi):
+        lst = self.groups[gi][1]
+        return next((i for i, s in enumerate(lst) if s["id"] not in self.app.story_seen), 0)
+
+    @property
+    def cur(self):
+        if not 0 <= self.gi < len(self.groups):
+            return None
+        lst = self.groups[self.gi][1]
+        return lst[self.si] if 0 <= self.si < len(lst) else None
+
+    @property
+    def paused(self):
+        return self.hold or self.user_pause
+
+    def alive(self):
+        try:
+            return bool(self.win.winfo_exists())
+        except tk.TclError:
+            return False
+
+    def show(self):
+        s = self.cur
+        if s is None:
+            return self.close()
+        if s["id"] not in self.app.stories:
+            return self.next()
+        self.elapsed = 0
+        self.app.mark_seen(s)
+        self.loading = bool(s.get("size")) and s["id"] not in self.app.story_data
+        if self.loading:
+            self.app.net.send({"type": "story_get", "id": s["id"]})
+        self.draw()
+
+    def draw(self):
+        cv, s, W, H, F = self.cv, self.cur, self.W, self.H, self.app.F
+        if s is None:
+            return
+        cv.delete("all")
+        mine = s.get("username") == self.app.name
+        data = self.app.story_data.get(s["id"])
+        caption = s.get("caption", "")
+        has_img = False
+        if self.loading:
+            cv.create_text(W / 2, H / 2, text="Загрузка…", fill="#fff", font=F["h"])
+        elif data:
+            ph = self.photos.get(s["id"])
+            if ph is None and HAS_PIL:
+                try:
+                    img = Image.open(io.BytesIO(data)).convert("RGB")
+                    img.thumbnail((W, H))
+                    ph = self.photos[s["id"]] = ImageTk.PhotoImage(img)
+                except Exception:
+                    ph = None
+            if ph is not None:
+                cv.create_image(W / 2, H / 2, image=ph)
+                has_img = True
+            else:
+                cv.create_text(W / 2, H / 2, text="Не удалось открыть изображение",
+                               fill="#fff", font=F["ui"])
+        if not has_img and not self.loading and not data:
+            cv.create_rectangle(0, 0, W, H, fill=color_for(s["id"]), outline="")
+            cv.create_text(W / 2, H / 2, text=caption or "…", fill=C["bg"], width=W - 60,
+                           font=(F["h"][0], 20, "bold"), justify="center")
+        if has_img and caption:
+            bottom = H - 64 if mine else H - 24
+            t = cv.create_text(W / 2, bottom, anchor="s", text=caption, fill="#fff",
+                               width=W - 40, font=F["text"], justify="center")
+            x0, y0, x1, y1 = cv.bbox(t)
+            r = cv.create_rectangle(0, y0 - 10, W, y1 + 10, fill="#000", outline="")
+            cv.tag_lower(r, t)
+        # шапка
+        cv.create_rectangle(0, 0, W, 66, fill="#000", outline="")
+        lst = self.groups[self.gi][1]
+        n, gap = len(lst), 4
+        seg = (W - 16 - gap * (n - 1)) / n
+        self.bar = None
+        for i in range(n):
+            x0 = 8 + i * (seg + gap)
+            cv.create_rectangle(x0, 8, x0 + seg, 11, fill="#555", outline="")
+            if i < self.si:
+                cv.create_rectangle(x0, 8, x0 + seg, 11, fill="#fff", outline="")
+            elif i == self.si:
+                self.bar, self.bar_x0, self.seg = cv.create_rectangle(
+                    x0, 8, x0, 11, fill="#fff", outline=""), x0, seg
+        user = s.get("username", "?")
+        cv.create_oval(14, 24, 46, 56, fill=color_for(user), outline="")
+        cv.create_text(30, 40, text=initial(user), fill=C["bg"], font=F["bold"])
+        cv.create_text(56, 32, anchor="w", text="Вы" if mine else user, fill="#fff", font=F["bold"])
+        cv.create_text(56, 50, anchor="w", text=time_ago(s.get("time")), fill="#aaa", font=F["small"])
+        cv.create_text(W - 24, 40, text="✕", fill="#fff", font=F["h"])
+        if self.paused:
+            cv.create_text(W - 56, 40, text="⏸", fill="#fff", font=F["h"])
+        if mine:
+            cv.create_rectangle(0, H - 48, W, H, fill="#111", outline="")
+            cv.create_text(20, H - 24, anchor="w", fill="#fff", font=F["bold"],
+                           text=f"👁 {len(s.get('views', []))} просмотров")
+            cv.create_text(W - 20, H - 24, anchor="e", fill=C["err"], font=F["bold"], text="🗑 Удалить")
+        self._update_bar()
+
+    def _update_bar(self):
+        if self.bar is not None:
+            self.cv.coords(self.bar, self.bar_x0, 8,
+                           self.bar_x0 + self.seg * min(1, self.elapsed / self.DUR), 11)
+
+    def _tick(self):
+        if not self.alive():
+            return
+        if not self.paused and not self.loading and self.cur is not None:
+            self.elapsed += self.TICK
+            if self.elapsed >= self.DUR:
+                self.next()
+            else:
+                self._update_bar()
+        self.win.after(self.TICK, self._tick)
+
+    def _down(self, _):
+        self._press, self.hold = time.time(), True
+
+    def _up(self, e):
+        self.hold = False
+        if time.time() - self._press < 0.25:
+            self._tap(e.x, e.y)
+        elif self.alive():
+            self.draw()
+
+    def _toggle_pause(self):
+        self.user_pause = not self.user_pause
+        self.draw()
+
+    def _tap(self, x, y):
+        s = self.cur
+        if s is None:
+            return
+        if y < 66 and x > self.W - 48:
+            return self.close()
+        if s.get("username") == self.app.name and y > self.H - 48:
+            self.user_pause = True
+            if x < self.W / 2:
+                v = s.get("views", [])
+                messagebox.showinfo("Просмотры", "\n".join(v) if v else "Пока никто не смотрел",
+                                    parent=self.win)
+            elif messagebox.askyesno("Удалить", "Удалить эту историю?", parent=self.win):
+                self.app.net.send({"type": "story_delete", "id": s["id"]})
+            self.user_pause = False
+            return self.draw() if self.alive() else None
+        if x < self.W / 3:
+            self.prev()
+        else:
+            self.next()
+
+    def next(self):
+        self.si += 1
+        if self.si >= len(self.groups[self.gi][1]):
+            self.gi += 1
+            if self.gi >= len(self.groups):
+                return self.close()
+            self.si = self._first_unseen(self.gi)
+        self.show()
+
+    def prev(self):
+        self.si -= 1
+        if self.si < 0:
+            if self.gi > 0:
+                self.gi -= 1
+                self.si = len(self.groups[self.gi][1]) - 1
+            else:
+                self.si = 0
+        self.show()
+
+    def on_data(self, sid):
+        s = self.cur
+        if s is not None and s["id"] == sid:
+            self.loading = False
+            self.elapsed = 0
+            self.draw()
+
+    def on_removed(self, sid):
+        s = self.cur
+        if s is not None and s["id"] == sid:
+            self.next()
+
+    def on_views(self, sid):
+        s = self.cur
+        if s is not None and s["id"] == sid:
+            self.draw()
+
+    def close(self):
+        if self.app.viewer is self:
+            self.app.viewer = None
+        if self.alive():
+            self.win.destroy()
+        self.app.render_stories()
+
+
+class StoryComposer:
+    """Создание истории: фото (файл или буфер обмена) + подпись, или просто текст."""
+    PW, PH = 240, 420
+
+    def __init__(self, app):
+        self.app, self.data, self.photo = app, None, None
+        F = app.F
+        w = self.win = tk.Toplevel(app.root)
+        w.title("Новая история")
+        w.configure(bg=C["bg"], padx=16, pady=16)
+        w.resizable(False, False)
+        w.transient(app.root)
+        self.cv = tk.Canvas(w, width=self.PW, height=self.PH, bg="#000", highlightthickness=0)
+        self.cv.pack(side=tk.LEFT)
+        col = tk.Frame(w, bg=C["bg"], padx=16)
+        col.pack(side=tk.LEFT, fill=tk.Y)
+        tk.Label(col, text="Новая история", bg=C["bg"], fg=C["fg"], font=F["h2"],
+                 anchor="w").pack(fill=tk.X, pady=(0, 10))
+        app.btn(col, "🖼 Выбрать фото", self.pick).pack(fill=tk.X, pady=2)
+        app.btn(col, "📋 Фото из буфера", self.paste).pack(fill=tk.X, pady=2)
+        app.btn(col, "✕ Без фото", self.clear_img).pack(fill=tk.X, pady=2)
+        tk.Label(col, text="Подпись", bg=C["bg"], fg=C["muted"], font=F["small"],
+                 anchor="w").pack(fill=tk.X, pady=(12, 2))
+        self.cap = tk.Text(col, height=5, width=26, wrap=tk.WORD, bg=C["input"], fg=C["fg"],
+                           insertbackground=C["fg"], font=F["ui"], relief=tk.FLAT, bd=0,
+                           padx=8, pady=6, highlightthickness=1,
+                           highlightbackground=C["card"], highlightcolor=C["accent"])
+        self.cap.pack(fill=tk.X)
+        self.cap.bind("<KeyRelease>", lambda e: self.redraw())
+        self.cap.bind("<<Paste>>", lambda e: w.after(10, self.redraw), add="+")
+        tk.Label(col, text="Исчезнет через 24 часа.\nБез фото получится текстовая история.",
+                 bg=C["bg"], fg=C["muted"], font=F["small"], justify="left",
+                 anchor="w").pack(fill=tk.X, pady=8)
+        app.btn(col, "Опубликовать", self.publish, "accent", pady=9).pack(side=tk.BOTTOM, fill=tk.X)
+        w.bind("<Escape>", lambda e: w.destroy())
+        self.cap.focus_set()
+        self.redraw()
+
+    def _caption(self):
+        return self.cap.get("1.0", "end-1c").strip()[:200]
+
+    def _set_image(self, img):
+        img = img.convert("RGB")
+        img.thumbnail((1080, 1920))
+        buf = io.BytesIO()
+        img.save(buf, "JPEG", quality=85)
+        self.data = buf.getvalue()
+        prev = img.copy()
+        prev.thumbnail((self.PW, self.PH))
+        self.photo = ImageTk.PhotoImage(prev)
+        self.redraw()
+
+    def pick(self):
+        path = filedialog.askopenfilename(parent=self.win, title="Фото для истории",
+                                          filetypes=[("Изображения", "*.png *.jpg *.jpeg *.gif *.bmp *.webp")])
+        if not path:
+            return
+        try:
+            if HAS_PIL:
+                self._set_image(Image.open(path))
+            else:
+                with open(path, "rb") as fh:
+                    self.data = fh.read()
+                self.redraw()
+        except Exception as e:
+            messagebox.showerror("Фото", f"Не удалось открыть: {e}", parent=self.win)
+
+    def paste(self):
+        clip = None
+        if ImageGrab is not None and HAS_PIL:
+            try:
+                clip = ImageGrab.grabclipboard()
+            except Exception:
+                clip = None
+        try:
+            if HAS_PIL and isinstance(clip, Image.Image):
+                return self._set_image(clip)
+            if HAS_PIL and isinstance(clip, list) and clip and os.path.isfile(clip[0]):
+                return self._set_image(Image.open(clip[0]))
+        except Exception:
+            pass
+        messagebox.showinfo("Буфер обмена", "В буфере обмена нет картинки", parent=self.win)
+
+    def clear_img(self):
+        self.data = self.photo = None
+        self.redraw()
+
+    def redraw(self):
+        cv, W, H = self.cv, self.PW, self.PH
+        cv.delete("all")
+        cap = self._caption()
+        if self.photo is not None:
+            cv.create_image(W / 2, H / 2, image=self.photo)
+            if cap:
+                t = cv.create_text(W / 2, H - 12, anchor="s", text=cap, fill="#fff",
+                                   width=W - 20, font=self.app.F["small"], justify="center")
+                x0, y0, x1, y1 = cv.bbox(t)
+                cv.tag_lower(cv.create_rectangle(0, y0 - 6, W, y1 + 6, fill="#000", outline=""), t)
+        elif self.data:
+            cv.create_text(W / 2, H / 2, text="Фото выбрано", fill="#fff", font=self.app.F["ui"])
+        else:
+            cv.create_rectangle(0, 0, W, H, fill=C["accent"], outline="")
+            cv.create_text(W / 2, H / 2, text=cap or "Напишите текст\nили выберите фото",
+                           fill=C["bg"], width=W - 30, justify="center", font=self.app.F["h"])
+
+    def publish(self):
+        cap = self._caption()
+        if not self.data and not cap:
+            return messagebox.showinfo("История", "Добавьте фото или текст", parent=self.win)
+        if self.data and len(self.data) > STORY_MAX_MB * 1024 * 1024:
+            return messagebox.showerror("История", f"Фото больше {STORY_MAX_MB} МБ", parent=self.win)
+        self.app.post_story(self.data or b"", cap, "story.jpg" if self.data else "")
+        self.win.destroy()
+
+
 def trunc(s, n):
     s = str(s)
     return s if len(s) <= n else s[:n - 1] + "…"
@@ -519,6 +892,11 @@ class App:
         self.room_unread = 0
         self.drafts = {}
         self.right_visible = True
+        self.stories, self.story_data = {}, {}
+        self.story_seen = set(self.cfg.get("story_seen", []))
+        self.stories_supported = False
+        self.viewer = None
+        self._pending_story = None
         self.unread, self.rc_attempt = 0, 0
         self._rc_job = self._toast = self._emoji_win = None
 
@@ -532,9 +910,34 @@ class App:
         for seq in ("<MouseWheel>", "<Button-4>", "<Button-5>"):
             self.root.bind_all(seq, self._on_wheel, add="+")
         self.root.bind("<FocusIn>", self._on_focus_in, add="+")
+        self.root.bind_all("<Control-KeyPress>", self._ctrl_key, add="+")
         self.root.protocol("WM_DELETE_WINDOW", self.on_close)
         self.show("connect")
         self.root.after(30, self._poll)
+        self.root.after(60000, self._expire_stories)
+
+    def _ctrl_key(self, e):
+        """Буфер обмена на любой раскладке (Ctrl+V на русской и т.д.)."""
+        if e.keysym.lower() in ("v", "c", "x", "z"):
+            return None                     # латиница — Tk справится сам
+        w = e.widget
+        if not isinstance(w, (tk.Text, tk.Entry)):
+            return None
+        ev = CTRL_KEYCODES.get(e.keycode)
+        if e.keysym.lower() == "a":
+            ev = "<<SelectAll>>"
+        if not ev:
+            return None
+        if ev == "<<SelectAll>>":
+            if isinstance(w, tk.Text):
+                w.tag_add("sel", "1.0", "end-1c")
+            else:
+                w.select_range(0, tk.END)
+        else:
+            w.event_generate(ev)
+        if w is self.inp.t:
+            self.root.after(10, self.inp._resize)
+        return "break"
 
     # ---------- оформление ----------
     def _init_fonts(self):
@@ -625,12 +1028,6 @@ class App:
             w = self.root.winfo_containing(e.x_root, e.y_root)
         except (KeyError, tk.TclError):
             return
-        while w is not None and not isinstance(w, ScrollFrame):
-            if isinstance(w, tk.Text):
-                return
-            w = w.master
-        if w is None or w.cv.yview() == (0.0, 1.0):
-            return
         if e.num == 4:
             step = -3
         elif e.num == 5:
@@ -639,6 +1036,16 @@ class App:
             step = -e.delta
         else:
             step = -3 if e.delta > 0 else 3
+        if w is getattr(self, "story_cv", None):
+            if self.story_cv.xview() != (0.0, 1.0):
+                self.story_cv.xview_scroll(step, "units")
+            return
+        while w is not None and not isinstance(w, ScrollFrame):
+            if isinstance(w, tk.Text):
+                return
+            w = w.master
+        if w is None or w.cv.yview() == (0.0, 1.0):
+            return
         w.cv.yview_scroll(step, "units")
 
     def emoji_picker(self, anchor, target):
@@ -797,6 +1204,10 @@ class App:
         self.btn(head, "🔗", self.join_by_id, "ghost", padx=8, pady=3).pack(side=tk.RIGHT)
         self.btn(head, "➕", self.create_room, "ghost", padx=8, pady=3).pack(side=tk.RIGHT, padx=4)
 
+        self.story_cv = tk.Canvas(L, bg=C["panel"], height=86, highlightthickness=0, bd=0,
+                                  xscrollincrement=20)
+        self.story_cv.pack(fill=tk.X, padx=4, pady=(0, 6))
+
         self.v_search = tk.StringVar()
         self.v_search.trace_add("write", lambda *a: self.render_left(reset=True))
         se = self.entry(L, self.v_search, F["ui"])
@@ -870,6 +1281,8 @@ class App:
             menu = [("Открыть", lambda r=rid: self.join(r)), ("Скопировать ID", lambda r=rid: self.copy(r))]
             if here:
                 menu.append(("Выйти из группы", self.leave_group))
+                if self.room_owner == self.name:
+                    menu.append(("🗑 Удалить группу", self.delete_room))
             self._side_card(sf.inner, title, title, sub,
                             here and self.active == ("room", None),
                             self.room_unread if here else 0, lambda r=rid: self.join(r), menu)
@@ -1056,6 +1469,8 @@ class App:
             menu = [("💬 Написать в ЛС", lambda u=u: self.open_dm(u)),
                     ("Разблокировать" if is_bl else "Заблокировать", lambda u=u: self.toggle_block(u)),
                     ("Скопировать имя", lambda u=u: self.copy(u))]
+            if self.room_owner == self.name:
+                menu.append(("⛔ Исключить из группы", lambda u=u: self.kick(u)))
             for w in widgets + [av]:
                 w.bind("<Button-3>", lambda e, m=menu: self._popup(e, m))
 
@@ -1094,6 +1509,15 @@ class App:
         if self.room_id and messagebox.askyesno("Выйти из группы",
                                                 f"Выйти из «{self.room_title}»?", parent=self.root):
             self._leave_current()
+
+    def kick(self, u):
+        if messagebox.askyesno("Исключить", f"Исключить {u} из группы?", parent=self.root):
+            self.net.send({"type": "kick", "username": u})
+
+    def delete_room(self):
+        if messagebox.askyesno("Удалить группу", f"Удалить «{self.room_title}» для всех?",
+                               parent=self.root):
+            self.net.send({"type": "delete_room"})
 
     def open_dm(self, peer):
         if not peer or peer == self.name:
@@ -1171,6 +1595,7 @@ class App:
             self.send_file(path=path)
 
     def on_paste(self, _):
+        self.root.after(10, self.inp._resize)
         if ImageGrab is None or not HAS_PIL:
             return None
         try:
@@ -1345,6 +1770,10 @@ class App:
         self.drafts.clear()
         self.rooms, self.users, self.room_id, self.room_unread = [], [], None, 0
         self.room_log.clear()
+        if self.viewer and self.viewer.alive():
+            self.viewer.close()
+        self.stories.clear()
+        self.story_data.clear()
         self.active = None
         self.name, self.unread = "", 0
         self._update_title()
@@ -1355,6 +1784,7 @@ class App:
         try:
             self.cfg["geometry"] = self.root.geometry()
             self.cfg["blocked"] = sorted(self.blocked)
+            self.cfg["story_seen"] = sorted(self.story_seen)[-500:]
             save_config(self.cfg)
         finally:
             self.manual_close = True
@@ -1370,7 +1800,46 @@ class App:
 
         if t in ("welcome", "rooms"):
             self.rooms = list(ev.get("rooms", []))
+            if t == "welcome":
+                self.stories_supported = "stories" in ev
+                self.stories = {s["id"]: s for s in ev.get("stories", []) if s.get("id")}
+                self.render_stories()
             self.render_left()
+
+        elif t == "story_new":
+            st = ev.get("story") or {}
+            if not st.get("id"):
+                return
+            self.stories[st["id"]] = st
+            mine = st.get("username") == self.name
+            if mine and self._pending_story is not None:
+                self.story_data[st["id"]] = self._pending_story
+                self._pending_story = None
+                self.toast("История опубликована", "ok")
+            elif not mine and st.get("username") not in self.blocked:
+                self.toast(f"📸 {st.get('username')} выложил(а) историю")
+            self.render_stories()
+
+        elif t == "story":
+            sid = ev.get("id")
+            self.story_data[sid] = ev.pop("_payload", b"")
+            if self.viewer and self.viewer.alive():
+                self.viewer.on_data(sid)
+
+        elif t == "story_removed":
+            sid = ev.get("id")
+            self.stories.pop(sid, None)
+            self.story_data.pop(sid, None)
+            if self.viewer and self.viewer.alive():
+                self.viewer.on_removed(sid)
+            self.render_stories()
+
+        elif t == "story_views":
+            st = self.stories.get(ev.get("id"))
+            if st is not None:
+                st["views"] = list(ev.get("viewers", []))
+                if self.viewer and self.viewer.alive():
+                    self.viewer.on_views(st["id"])
 
         elif t == "room_created":
             self.toast("Группа создана", "ok")
@@ -1466,6 +1935,92 @@ class App:
                 self.room_log.system(f"⚠ {text}", "err")
             else:
                 self.toast(f"⚠ {text}", "err", 5000)
+
+    # ---------- истории ----------
+    def story_groups(self):
+        by = {}
+        for st in self.stories.values():
+            if st.get("username") not in self.blocked:
+                by.setdefault(st.get("username"), []).append(st)
+        for lst in by.values():
+            lst.sort(key=lambda x: x.get("time", 0))
+        mine = by.pop(self.name, [])
+        others = sorted(by.items(), key=lambda kv: (
+            all(x["id"] in self.story_seen for x in kv[1]), -kv[1][-1].get("time", 0)))
+        return ([(self.name, mine)] if mine else []) + others
+
+    def render_stories(self):
+        cv = self.story_cv
+        cv.delete("all")
+        groups = self.story_groups()
+        mine = next((g for g in groups if g[0] == self.name), None)
+        items = ([] if mine else [(self.name, [])]) + groups
+        x = 6
+        for i, (user, lst) in enumerate(items):
+            is_me = user == self.name
+            seen = all(s["id"] in self.story_seen for s in lst)
+            cx, cy, tag = x + 30, 34, f"g{i}"
+            if lst:
+                cv.create_oval(cx - 28, cy - 28, cx + 28, cy + 28, width=3, tags=tag,
+                               outline=C["muted"] if seen or is_me else C["accent"])
+            cv.create_oval(cx - 23, cy - 23, cx + 23, cy + 23, fill=color_for(user),
+                           outline="", tags=tag)
+            cv.create_text(cx, cy, text=initial(user), fill=C["bg"], font=self.F["h"], tags=tag)
+            cv.create_text(cx, 76, text="Вы" if is_me else trunc(user, 9),
+                           fill=C["fg"] if (lst and not seen) or is_me else C["muted"],
+                           font=self.F["small"], tags=tag)
+            if is_me:
+                cv.create_oval(cx + 10, cy + 10, cx + 28, cy + 28, fill=C["accent"],
+                               outline=C["panel"], width=2, tags=("plus",))
+                cv.create_text(cx + 19, cy + 19, text="+", fill=C["bg"],
+                               font=self.F["bold"], tags=("plus",))
+                cv.tag_bind(tag, "<Button-1>", lambda e, has=bool(lst):
+                            self.open_stories(self.name) if has else self.new_story())
+            else:
+                cv.tag_bind(tag, "<Button-1>", lambda e, u=user: self.open_stories(u))
+            for tg in (tag, "plus"):
+                cv.tag_bind(tg, "<Enter>", lambda e: cv.config(cursor="hand2"))
+                cv.tag_bind(tg, "<Leave>", lambda e: cv.config(cursor=""))
+            x += 66
+        cv.tag_bind("plus", "<Button-1>", lambda e: self.new_story())
+        cv.tag_raise("plus")
+        cv.configure(scrollregion=(0, 0, x, 86))
+
+    def open_stories(self, user):
+        groups = [(u, list(lst)) for u, lst in self.story_groups()]
+        gi = next((i for i, g in enumerate(groups) if g[0] == user), None)
+        if gi is None:
+            return
+        if self.viewer and self.viewer.alive():
+            self.viewer.close()
+        self.viewer = StoryViewer(self, groups, gi)
+
+    def mark_seen(self, st):
+        if st["id"] in self.story_seen:
+            return
+        self.story_seen.add(st["id"])
+        if st.get("username") != self.name:
+            self.net.send({"type": "story_view", "id": st["id"]})
+
+    def new_story(self):
+        if not self.stories_supported:
+            return self.toast("Сервер не поддерживает истории — запустите новый server.py", "err", 5000)
+        StoryComposer(self)
+
+    def post_story(self, data, caption, filename):
+        if not self.net.send({"type": "story_post", "caption": caption, "filename": filename,
+                              "size": len(data)}, data):
+            return self.toast("Нет соединения", "err")
+        self._pending_story = data
+        self.toast("Публикую историю…")
+
+    def _expire_stories(self):
+        now = time.time()
+        for sid in [k for k, v in self.stories.items() if now - v.get("time", now) > STORY_TTL]:
+            self.stories.pop(sid, None)
+            self.story_data.pop(sid, None)
+        self.render_stories()
+        self.root.after(60000, self._expire_stories)
 
     def run(self):
         if not HAS_PIL:
