@@ -1,433 +1,344 @@
-"""
-ChatHub СЕРВЕР — комнаты, роли, кик, ЛС, медиа.
+"""ChatHub СЕРВЕР v2: группы, ЛС, файлы, истории (24 ч).
 Запуск: python server.py
 """
+import collections
 import json
+import os
+import secrets
 import socket
 import threading
-import sys
-import uuid
-from datetime import datetime
+import time
 
-HOST = '0.0.0.0'
-PORT = 5000
-MAX_FRAME = 30 * 1024 * 1024
-MAX_FILE = 50 * 1024 * 1024
-HISTORY_LEN = 200
+HOST, PORT = "0.0.0.0", 5000
+MAX_MEDIA = 50 * 1024 * 1024
+MAX_STORY = 10 * 1024 * 1024
+MAX_HEADER = 1024 * 1024
+STORY_TTL = 24 * 3600
+HISTORY = 200
+PAYLOAD_TYPES = ("media", "story", "story_post")
 
-clients = {}
-rooms = {}
-lock = threading.Lock()
-
-
-def now_str():
-    return datetime.now().strftime("%H:%M:%S")
+L = threading.RLock()
+clients = {}     # name -> Client
+rooms = {}       # id -> {"title", "owner", "members": set, "history": deque}
+stories = {}     # id -> {"id", "username", "caption", "filename", "size", "time", "views": set, "data"}
 
 
-def log(t):
-    print(f"[{now_str()}] {t}", flush=True)
-
-
-# --------------------------------------------------- protocol
+# ===== протокол =====
 def encode_frame(obj, payload=b""):
     data = json.dumps(obj, ensure_ascii=False).encode("utf-8")
     return len(data).to_bytes(4, "big") + data + payload
 
 
-def recv_exact(sock, n):
+def recv_exact(s, n):
     buf = bytearray()
     while len(buf) < n:
-        chunk = sock.recv(min(65536, n - len(buf)))
-        if not chunk:
+        c = s.recv(min(65536, n - len(buf)))
+        if not c:
             return None
-        buf += chunk
+        buf += c
     return bytes(buf)
 
 
-def read_packet(sock):
-    header = recv_exact(sock, 4)
-    if header is None:
+def read_packet(s):
+    h = recv_exact(s, 4)
+    if h is None:
         return None
-    size = int.from_bytes(header, "big")
-    if size == 0 or size > MAX_FRAME:
-        raise ValueError(f"bad frame size {size}")
-    raw = recv_exact(sock, size)
+    size = int.from_bytes(h, "big")
+    if size > MAX_HEADER:
+        raise ValueError("header too big")
+    raw = recv_exact(s, size)
     if raw is None:
         return None
     ev = json.loads(raw.decode("utf-8"))
-    if ev.get("type") == "media":
-        n = ev.get("size", 0)
-        if not isinstance(n, int) or not 0 < n <= MAX_FILE:
-            raise ValueError(f"bad payload size {n!r}")
-        payload = recv_exact(sock, n)
-        if payload is None:
+    if ev.get("type") in PAYLOAD_TYPES:
+        n = int(ev.get("size", 0))
+        if n < 0 or n > MAX_MEDIA:
+            raise ValueError("payload too big")
+        p = recv_exact(s, n) if n else b""
+        if p is None:
             return None
-        ev["_payload"] = payload
+        ev["_payload"] = p
     return ev
 
 
-def send_packet(sock, obj, payload=b""):
-    try:
-        sock.sendall(encode_frame(obj, payload))
-    except Exception:
-        pass
+class Client:
+    def __init__(self, sock, addr):
+        self.sock, self.addr = sock, addr
+        self.name, self.room = None, None
+        self.lock = threading.Lock()
+
+    def send(self, obj, payload=b""):
+        try:
+            with self.lock:
+                self.sock.sendall(encode_frame(obj, payload))
+            return True
+        except OSError:
+            return False
+
+    def error(self, text):
+        self.send({"type": "error", "text": text})
 
 
-# --------------------------------------------------- helpers
-def broadcast_room(room_id, obj, payload=b"", exclude=None):
-    with lock:
-        targets = [c for c, info in clients.items()
-                   if info["room"] == room_id and c is not exclude]
-    for c in targets:
-        send_packet(c, obj, payload)
+def log(*a):
+    print(time.strftime("[%H:%M:%S]"), *a, flush=True)
 
 
-def push_history(room_id, ev):
-    meta = {k: v for k, v in ev.items() if k != "_payload"}
-    with lock:
-        if room_id in rooms:
-            rooms[room_id]["history"].append(meta)
-            if len(rooms[room_id]["history"]) > HISTORY_LEN:
-                rooms[room_id]["history"].pop(0)
+# ===== помощники =====
+def room_summary():
+    return [{"id": rid, "title": r["title"], "owner": r["owner"], "count": len(r["members"])}
+            for rid, r in rooms.items()]
 
 
-def room_users(room_id):
-    with lock:
-        return [info["name"] for c, info in clients.items() if info["room"] == room_id]
+def broadcast_all(obj):
+    for c in list(clients.values()):
+        c.send(obj)
 
 
-def room_owner(room_id):
-    with lock:
-        r = rooms.get(room_id)
-        return r["owner_name"] if r else None
+def broadcast_rooms():
+    broadcast_all({"type": "rooms", "rooms": room_summary()})
 
 
-def rooms_list():
-    with lock:
-        return [{
-            "id": rid,
-            "title": r["title"],
-            "owner": r["owner_name"],
-            "avatar": r.get("avatar"),
-            "count": sum(1 for info in clients.values() if info["room"] == rid),
-        } for rid, r in rooms.items()]
+def broadcast_room(rid, obj, payload=b""):
+    r = rooms.get(rid)
+    if not r:
+        return
+    for name in list(r["members"]):
+        c = clients.get(name)
+        if c:
+            c.send(obj, payload)
 
 
-def broadcast_rooms_all():
-    data = {"type": "rooms", "rooms": rooms_list()}
-    with lock:
-        targets = list(clients.keys())
-    for c in targets:
-        send_packet(c, data)
+def send_users(rid):
+    r = rooms.get(rid)
+    if r:
+        broadcast_room(rid, {"type": "users", "users": sorted(r["members"]), "owner": r["owner"]})
 
 
-def send_users(room_id):
-    broadcast_room(room_id, {
-        "type": "users",
-        "users": room_users(room_id),
-        "owner": room_owner(room_id),
-    })
+def system(rid, text):
+    broadcast_room(rid, {"type": "system", "text": text, "time": time.time()})
 
 
-# --------------------------------------------------- handler
-def handle(sock, addr):
-    log(f"➕ Подключился {addr}")
-    name = None
+def leave_current(c, announce=True):
+    rid, c.room = c.room, None
+    r = rooms.get(rid)
+    if not r:
+        return
+    r["members"].discard(c.name)
+    if announce:
+        send_users(rid)
+        system(rid, f"{c.name} вышел(а)")
+
+
+def story_meta(s, viewer):
+    m = {k: s[k] for k in ("id", "username", "caption", "filename", "size", "time")}
+    if viewer == s["username"]:
+        m["views"] = sorted(s["views"])
+    return m
+
+
+def live_stories():
+    now = time.time()
+    return [s for s in stories.values() if now - s["time"] < STORY_TTL]
+
+
+def safe_name(fn):
+    base = os.path.basename(str(fn or "")).strip() or "file"
+    return "".join(ch if ch not in '<>:"/\\|?*' and ord(ch) >= 32 else "_" for ch in base)[:120]
+
+
+# ===== обработка команд =====
+def dispatch(c, ev):
+    t = ev.get("type")
+
+    if t == "create_room":
+        title = " ".join(str(ev.get("title", "")).split())[:40]
+        if not title:
+            return c.error("Пустое название")
+        rid = secrets.token_hex(3)
+        while rid in rooms:
+            rid = secrets.token_hex(3)
+        rooms[rid] = {"title": title, "owner": c.name, "members": set(),
+                      "history": collections.deque(maxlen=HISTORY)}
+        log(f"{c.name} создал «{title}» [{rid}]")
+        c.send({"type": "room_created", "id": rid})
+        broadcast_rooms()
+
+    elif t == "join_room":
+        rid = str(ev.get("id", "")).strip()
+        r = rooms.get(rid)
+        if not r:
+            return c.error("Группа не найдена")
+        if c.room != rid:
+            leave_current(c)
+            c.room = rid
+            r["members"].add(c.name)
+        c.send({"type": "room_joined", "id": rid, "title": r["title"], "owner": r["owner"],
+                "users": sorted(r["members"]), "history": list(r["history"])})
+        send_users(rid)
+        system(rid, f"{c.name} вошёл(ла)")
+        broadcast_rooms()
+
+    elif t == "leave_room":
+        leave_current(c)
+        broadcast_rooms()
+
+    elif t == "chat":
+        text = str(ev.get("text", ""))[:4000]
+        if not c.room:
+            return c.error("Вы не в группе")
+        if not text.strip():
+            return
+        msg = {"type": "chat", "username": c.name, "text": text, "time": time.time()}
+        rooms[c.room]["history"].append(msg)
+        broadcast_room(c.room, msg)
+
+    elif t == "dm":
+        to = str(ev.get("to", ""))
+        text = str(ev.get("text", ""))[:4000]
+        target = clients.get(to)
+        if not target:
+            return c.error(f"{to} сейчас не в сети")
+        if text.strip():
+            target.send({"type": "dm", "from": c.name, "to": to, "text": text, "time": time.time()})
+
+    elif t == "media":
+        if not c.room:
+            return c.error("Вы не в группе")
+        p = ev.get("_payload", b"")
+        broadcast_room(c.room, {"type": "media", "username": c.name,
+                                "filename": safe_name(ev.get("filename")),
+                                "size": len(p), "time": time.time()}, p)
+
+    elif t == "kick":
+        r = rooms.get(c.room)
+        u = str(ev.get("username", ""))
+        if not r or r["owner"] != c.name:
+            return c.error("Исключать может только создатель группы")
+        target = clients.get(u)
+        if not target or target.room != c.room or u == c.name:
+            return c.error("Пользователь не найден в группе")
+        rid = c.room
+        leave_current(target, announce=False)
+        target.send({"type": "kicked", "text": f"Вас исключили из «{r['title']}»"})
+        send_users(rid)
+        system(rid, f"{u} исключён(а)")
+        broadcast_rooms()
+
+    elif t == "delete_room":
+        r = rooms.get(c.room)
+        if not r or r["owner"] != c.name:
+            return c.error("Удалить группу может только её создатель")
+        rid = c.room
+        for name in list(r["members"]):
+            m = clients.get(name)
+            if m:
+                m.room = None
+                m.send({"type": "room_deleted", "text": f"Группа «{r['title']}» удалена"})
+        del rooms[rid]
+        broadcast_rooms()
+
+    elif t == "story_post":
+        p = ev.get("_payload", b"")
+        if len(p) > MAX_STORY:
+            return c.error("История слишком большая (макс. 10 МБ)")
+        caption = str(ev.get("caption", ""))[:200]
+        if not p and not caption.strip():
+            return c.error("Пустая история")
+        sid = secrets.token_hex(6)
+        s = stories[sid] = {"id": sid, "username": c.name, "caption": caption,
+                            "filename": safe_name(ev.get("filename")) if p else "",
+                            "size": len(p), "time": time.time(), "views": set(), "data": p}
+        log(f"{c.name} выложил историю [{sid}]")
+        for m in list(clients.values()):
+            m.send({"type": "story_new", "story": story_meta(s, m.name)})
+
+    elif t == "story_get":
+        s = stories.get(ev.get("id"))
+        if not s:
+            return c.send({"type": "story_removed", "id": ev.get("id")})
+        c.send({"type": "story", "id": s["id"], "size": len(s["data"])}, s["data"])
+
+    elif t == "story_view":
+        s = stories.get(ev.get("id"))
+        if s and c.name != s["username"] and c.name not in s["views"]:
+            s["views"].add(c.name)
+            author = clients.get(s["username"])
+            if author:
+                author.send({"type": "story_views", "id": s["id"], "viewers": sorted(s["views"])})
+
+    elif t == "story_delete":
+        s = stories.get(ev.get("id"))
+        if s and s["username"] == c.name:
+            del stories[s["id"]]
+            broadcast_all({"type": "story_removed", "id": s["id"]})
+
+    else:
+        c.error(f"Неизвестная команда: {t}")
+
+
+def handle_client(sock, addr):
+    c = Client(sock, addr)
     try:
         ev = read_packet(sock)
-        if ev is None or ev.get("type") != "join":
+        if not ev or ev.get("type") != "join":
             return
-
-        requested = (ev.get("username") or "").strip() or f"Гость_{addr[1]}"
-        requested = " ".join(requested.split())[:32]
-
-        with lock:
-            taken = {info["name"] for info in clients.values()}
-        final = requested
-        i = 2
-        renamed = False
-        while final in taken:
-            final = f"{requested}_{i}"
-            renamed = True
-            i += 1
-
-        with lock:
-            clients[sock] = {"name": final, "room": None, "addr": addr}
-        name = final
-        log(f"✅ {name} вошёл (онлайн: {len(clients)})")
-
-        send_packet(sock, {
-            "type": "welcome",
-            "username": name,
-            "renamed": renamed,
-            "rooms": rooms_list(),
-        })
-        broadcast_rooms_all()
-
+        name = " ".join(str(ev.get("username", "")).split())[:32]
+        with L:
+            if not name:
+                return c.error("Пустое имя")
+            if name in clients:
+                return c.error(f"Имя «{name}» уже занято")
+            c.name = name
+            clients[name] = c
+            c.send({"type": "welcome", "rooms": room_summary(),
+                    "stories": [story_meta(s, name) for s in live_stories()]})
+        log(f"+ {name} ({addr[0]})")
         while True:
             ev = read_packet(sock)
             if ev is None:
                 break
-            t = ev.get("type")
-
-            # ---------- СОЗДАТЬ ЧАТ ----------
-            if t == "create_room":
-                title = (ev.get("title") or "Без названия").strip()[:40]
-                avatar = ev.get("avatar")
-                rid = uuid.uuid4().hex[:8]
-                with lock:
-                    rooms[rid] = {"title": title, "owner_name": name,
-                                  "avatar": avatar, "history": [], "kicked": set()}
-                log(f"🏠 {name} создал '{title}' ({rid})")
-                send_packet(sock, {"type": "room_created", "id": rid, "title": title})
-                broadcast_rooms_all()
-
-            # ---------- ВОЙТИ В ЧАТ ----------
-            elif t == "join_room":
-                rid = ev.get("id")
-                with lock:
-                    if rid not in rooms:
-                        send_packet(sock, {"type": "error", "text": "чат не найден"})
-                        continue
-                    if name in rooms[rid]["kicked"]:
-                        send_packet(sock, {"type": "error",
-                                           "text": "вы заблокированы в этом чате"})
-                        continue
-                    old = clients[sock]["room"]
-                    clients[sock]["room"] = rid
-                    hist = list(rooms[rid]["history"])
-                    title = rooms[rid]["title"]
-                    owner = rooms[rid]["owner_name"]
-                    avatar = rooms[rid].get("avatar")
-
-                if old and old != rid:
-                    broadcast_room(old, {"type": "system", "text": f"{name} вышел"})
-                    send_users(old)
-
-                log(f"➡  {name} → '{title}' ({rid})")
-                send_packet(sock, {
-                    "type": "room_joined",
-                    "id": rid, "title": title, "owner": owner, "avatar": avatar,
-                    "history": hist, "users": room_users(rid),
-                })
-                broadcast_room(rid, {"type": "system",
-                                     "text": f"{name} присоединился"}, exclude=sock)
-                send_users(rid)
-                broadcast_rooms_all()
-
-            # ---------- ВЫЙТИ ----------
-            elif t == "leave_room":
-                with lock:
-                    old = clients[sock]["room"]
-                    clients[sock]["room"] = None
-                if old:
-                    broadcast_room(old, {"type": "system", "text": f"{name} вышел"})
-                    send_users(old)
-                send_packet(sock, {"type": "rooms", "rooms": rooms_list()})
-                broadcast_rooms_all()
-
-            # ---------- ЛИЧНОЕ СООБЩЕНИЕ ----------
-            elif t == "dm":
-                target_name = ev.get("to")
-                text = (ev.get("text") or "").strip()
-                if not target_name or not text:
-                    continue
-                with lock:
-                    target_socks = [c for c, info in clients.items()
-                                    if info["name"] == target_name]
-                out = {"type": "dm", "from": name, "to": target_name,
-                       "text": text, "time": now_str()}
-                log(f"✉  {name} → {target_name}: {text}")
-                for c in target_socks:
-                    send_packet(c, out)
-                # отправителю — подтверждение (для отображения у себя)
-                send_packet(sock, out)
-
-            # ---------- КИК ----------
-            elif t == "kick":
-                target = ev.get("username")
-                with lock:
-                    rid = clients[sock]["room"]
-                    if not rid or rid not in rooms:
-                        continue
-                    if rooms[rid]["owner_name"] != name:
-                        send_packet(sock, {"type": "error",
-                                           "text": "только владелец может кикать"})
-                        continue
-                    if target == name:
-                        send_packet(sock, {"type": "error",
-                                           "text": "нельзя кикнуть себя"})
-                        continue
-                    rooms[rid]["kicked"].add(target)
-                    target_socks = [c for c, info in clients.items()
-                                    if info["name"] == target and info["room"] == rid]
-                    for c in target_socks:
-                        clients[c]["room"] = None
-
-                log(f"🚫 {name} кикнул {target} из {rid}")
-                for c in target_socks:
-                    send_packet(c, {"type": "kicked", "room": rid,
-                                    "text": "Вас исключили из чата"})
-                broadcast_room(rid, {"type": "system", "text": f"{target} исключён"})
-                send_users(rid)
-
-            # ---------- РАЗБЛОКИРОВАТЬ ----------
-            elif t == "unblock":
-                target = ev.get("username")
-                with lock:
-                    rid = clients[sock]["room"]
-                    if not rid or rid not in rooms:
-                        continue
-                    if rooms[rid]["owner_name"] != name:
-                        continue
-                    rooms[rid]["kicked"].discard(target)
-                log(f"✅ {name} разблокировал {target} в {rid}")
-                send_packet(sock, {"type": "system", "text": f"{target} разблокирован"})
-
-            # ---------- УДАЛИТЬ ЧАТ ----------
-            elif t == "delete_room":
-                with lock:
-                    rid = clients[sock]["room"]
-                    if not rid or rid not in rooms:
-                        continue
-                    if rooms[rid]["owner_name"] != name:
-                        send_packet(sock, {"type": "error",
-                                           "text": "только владелец может удалить"})
-                        continue
-                    kicked_socks = [c for c, info in clients.items() if info["room"] == rid]
-                    for c in kicked_socks:
-                        clients[c]["room"] = None
-                    del rooms[rid]
-
-                log(f"🗑  {name} удалил чат {rid}")
-                for c in kicked_socks:
-                    send_packet(c, {"type": "room_deleted",
-                                    "text": "Чат удалён владельцем"})
-                broadcast_rooms_all()
-
-            # ---------- ТЕКСТ ----------
-            elif t == "chat":
-                with lock:
-                    rid = clients[sock]["room"]
-                if not rid:
-                    continue
-                text = (ev.get("text") or "").strip()
-                if not text:
-                    continue
-                out = {"type": "chat", "username": name, "text": text,
-                       "room": rid, "time": now_str()}
-                log(f"💬 [{rid}] {name}: {text}")
-                push_history(rid, out)
-                broadcast_room(rid, out, exclude=sock)
-
-            # ---------- МЕДИА ----------
-            elif t == "media":
-                with lock:
-                    rid = clients[sock]["room"]
-                if not rid:
-                    continue
-                payload = ev.pop("_payload", b"")
-                filename = ev.get("filename", "file")
-                out = {"type": "media", "username": name, "filename": filename,
-                       "size": len(payload), "room": rid, "time": now_str()}
-                log(f"📎 [{rid}] {name}: {filename} ({len(payload)} байт)")
-                push_history(rid, out)
-                broadcast_room(rid, out, payload=payload, exclude=sock)
-
-            # ---------- СПИСОК ЧАТОВ ----------
-            elif t == "list_rooms":
-                send_packet(sock, {"type": "rooms", "rooms": rooms_list()})
-
-            elif t == "ping":
-                send_packet(sock, {"type": "pong"})
-
-            else:
-                log(f"⚠  {name}: неизвестный type={t!r}")
-
-    except Exception as e:
-        log(f"⚠  Ошибка у {addr}: {type(e).__name__}: {e}")
+            with L:
+                dispatch(c, ev)
+    except (OSError, ValueError, UnicodeDecodeError):
+        pass
     finally:
-        with lock:
-            info = clients.pop(sock, None)
-        if info and info["room"]:
-            broadcast_room(info["room"], {"type": "system",
-                                          "text": f"{info['name']} отключился"})
-            send_users(info["room"])
-        broadcast_rooms_all()
+        with L:
+            if c.name and clients.get(c.name) is c:
+                leave_current(c)
+                del clients[c.name]
+                broadcast_rooms()
+                log(f"- {c.name}")
         try:
             sock.close()
-        except Exception:
+        except OSError:
             pass
-        if name:
-            log(f"❌ {name} отключился (онлайн: {len(clients)})")
 
 
-def get_local_ips():
-    ips = set()
-    try:
-        for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
-            ips.add(info[4][0])
-    except Exception:
-        pass
-    try:
-        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        s.connect(("8.8.8.8", 80))
-        ips.add(s.getsockname()[0])
-        s.close()
-    except Exception:
-        pass
-    return sorted(ips)
-
-
-def check_port_free():
-    test = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    try:
-        test.bind(('0.0.0.0', PORT))
-        test.close()
-        return True
-    except OSError:
-        test.close()
-        return False
+def expire_loop():
+    while True:
+        time.sleep(60)
+        with L:
+            now = time.time()
+            for sid in [k for k, s in stories.items() if now - s["time"] >= STORY_TTL]:
+                del stories[sid]
+                broadcast_all({"type": "story_removed", "id": sid})
 
 
 def main():
-    print("=" * 55)
-    print("ChatHub СЕРВЕР")
-    print(f"Порт: {PORT}")
-
-    if not check_port_free():
-        print(f"❌ Порт {PORT} занят! Закрой старый сервер.")
-        sys.exit(1)
-
     srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-    try:
-        srv.bind((HOST, PORT))
-    except OSError as e:
-        print(f"❌ bind: {e}")
-        sys.exit(1)
-    srv.listen(10)
-
-    print(f"✅ Слушаем на {HOST}:{PORT}")
-    print("IP для клиентов:")
-    for ip in get_local_ips():
-        print(f"   → {ip}:{PORT}")
-    print("Ждём подключений... (Ctrl+C — стоп)")
-    print("=" * 55, flush=True)
-
+    srv.bind((HOST, PORT))
+    srv.listen(50)
+    threading.Thread(target=expire_loop, daemon=True).start()
+    log(f"ChatHub сервер слушает {HOST}:{PORT}")
     try:
         while True:
-            c, a = srv.accept()
-            threading.Thread(target=handle, args=(c, a), daemon=True).start()
+            sock, addr = srv.accept()
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+            threading.Thread(target=handle_client, args=(sock, addr), daemon=True).start()
     except KeyboardInterrupt:
-        print(f"\n[{now_str()}] 🛑 Остановка...")
+        log("Остановлен")
     finally:
-        with lock:
-            for c in list(clients):
-                try:
-                    c.close()
-                except Exception:
-                    pass
         srv.close()
 
 
